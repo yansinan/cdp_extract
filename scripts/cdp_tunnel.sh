@@ -123,19 +123,43 @@ check_remote_cdp() {
 
 # 远端 Chrome 启动脚本（通过 SSH 推送）
 start_remote_chrome() {
-  ssh "${SSH_KEY_ARG[@]}" -o BatchMode=yes -o ConnectTimeout="${CONNECT_TIMEOUT}" "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
+  # 用 <<'EOF' (quoted heredoc) 防 serverhome 端在 set -u 下误报 unbound。
+  # CDP_TUNNEL_* env 在 ssh 命令字符串里 inline export（ssh 不传本地 env 到远端）。
+  # 兼容 macOS Chrome + Debian chromium (sway Wayland 桌面需 WAYLAND_DISPLAY)。
+  ssh "${SSH_KEY_ARG[@]}" -o BatchMode=yes -o ConnectTimeout="${CONNECT_TIMEOUT}" \
+    "${REMOTE_USER}@${REMOTE_HOST}" \
+    "export CDP_TUNNEL_REMOTE_CHROME_BIN='${REMOTE_CHROME_BIN}' CDP_TUNNEL_REMOTE_PIDFILE='${REMOTE_PIDFILE:-/tmp/cdp_extract_chrome.pid}' CDP_TUNNEL_REMOTE_CHROME_PROFILE='${REMOTE_CHROME_PROFILE}' CDP_TUNNEL_REMOTE_CHROME_ARGS='${REMOTE_CHROME_ARGS:---no-first-run}' CDP_TUNNEL_REMOTE_DEBUG_PORT='${REMOTE_DEBUG_PORT:-9222}'; bash -s" \
+    <<'EOF'
 set -euo pipefail
-CHROME_BIN="${REMOTE_CHROME_BIN}"
-PIDFILE="${REMOTE_PIDFILE}"
-PROFILE="${REMOTE_CHROME_PROFILE}"
+CHROME_BIN="${CDP_TUNNEL_REMOTE_CHROME_BIN}"
+PIDFILE="${CDP_TUNNEL_REMOTE_PIDFILE}"
+PROFILE="${CDP_TUNNEL_REMOTE_CHROME_PROFILE}"
+CHROME_ARGS="${CDP_TUNNEL_REMOTE_CHROME_ARGS}"
+REMOTE_DEBUG_PORT="${CDP_TUNNEL_REMOTE_DEBUG_PORT}"
 LOG="/tmp/cdp_extract_chrome.log"
-REMOTE_DEBUG_PORT=${REMOTE_DEBUG_PORT}
+
+# 有头 Chrome 需要连到桌面 compositor（sway/GNOME 等）。
+# SSH nohup 启动时丢失 session env vars，必须显式填充。
+# macOS Chrome 自己解析 DISPLAY / NSTask；Debian chromium 需要 wayland。
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-1" ]; then
+    export WAYLAND_DISPLAY=wayland-1
+  else
+    for _w in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/wayland-*; do
+      [ -S "$_w" ] || continue
+      _base="${_w##*/}"
+      case "$_base" in wayland-*) export WAYLAND_DISPLAY="$_base"; break ;; esac
+    done
+  fi
+fi
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" >/dev/null 2>&1; then
   echo "[start_remote_browser_tunnel]REMOTE_ALREADY_RUNNING"
   exit 0
 fi
 if [ -x "$CHROME_BIN" ]; then
-  nohup "$CHROME_BIN" --remote-debugging-port=$REMOTE_DEBUG_PORT --user-data-dir="$PROFILE" $REMOTE_CHROME_ARGS >"$LOG" 2>&1 &
+  nohup "$CHROME_BIN" --remote-debugging-port=$REMOTE_DEBUG_PORT --user-data-dir="$PROFILE" $CHROME_ARGS >"$LOG" 2>&1 &
   echo $! > "$PIDFILE"
   sleep 2
   if curl -sS --max-time 3 "http://127.0.0.1:$REMOTE_DEBUG_PORT/json/version" >/dev/null 2>&1; then
