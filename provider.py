@@ -104,6 +104,87 @@ def _check_local_cdp(cdp_url: str | None = None) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# 熔断 + profile 占用保护 (2026-12-26)
+# ---------------------------------------------------------------------------
+# 背景: 每次 _ensure_cdp() 失败都会 Popen 一个 Chrome; 同一 user-data-dir 已有
+# 实例在跑时, Chrome 走 "Opening in existing browser session." 转发给现有实例并
+# 开新窗, 10s 后 9222 仍不通. 连续失败 3 次进入冷却期, 期间不再拉起任何东西.
+CDP_BREAKER_MAX_FAILURES = 3
+CDP_BREAKER_COOLDOWN_S = 600
+CDP_BREAKER_FILE = os.path.join(
+    os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
+    "cache", "cdp_extract_breaker.json",
+)
+
+
+def _breaker_read() -> dict:
+    try:
+        with open(CDP_BREAKER_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _breaker_is_open() -> bool:
+    """熔断期内 → True (冷却期结束后自动半开, 允许再试一次)."""
+    info = _breaker_read()
+    return float(info.get("open_until", 0)) > time.time()
+
+
+def _breaker_record_failure() -> None:
+    """记录一次失败; 连续失败达到阈值 → 进入冷却期."""
+    info = _breaker_read()
+    failures = int(info.get("failures", 0)) + 1
+    info["failures"] = failures
+    if failures >= CDP_BREAKER_MAX_FAILURES:
+        info["open_until"] = time.time() + CDP_BREAKER_COOLDOWN_S
+        info["failures"] = 0  # 冷却期后重新计数(半开)
+        logger.warning(
+            "CDP 连续失败 %d 次, 熔断 %ds 不再拉起",
+            CDP_BREAKER_MAX_FAILURES, CDP_BREAKER_COOLDOWN_S,
+        )
+    try:
+        os.makedirs(os.path.dirname(CDP_BREAKER_FILE), exist_ok=True)
+        with open(CDP_BREAKER_FILE, "w") as f:
+            json.dump(info, f)
+    except OSError as exc:
+        logger.debug("写熔断状态失败: %s", exc)
+
+
+def _breaker_reset() -> None:
+    info = _breaker_read()
+    if info:
+        try:
+            os.remove(CDP_BREAKER_FILE)
+        except OSError:
+            pass
+
+
+def _profile_in_use(user_data_dir: str) -> bool:
+    """该 user-data-dir 是否已有 Chrome 实例在跑 (SingletonLock → pid).
+
+    实测: <user-data-dir>/SingletonLock 是指向 "hostname-pid" 的符号链接
+    (本机: x1tablet-3531). os.kill(pid, 0) 探测进程存活:
+    https://docs.python.org/3/library/os.html#os.kill
+    """
+    lock = os.path.join(user_data_dir, "SingletonLock")
+    if not os.path.islink(lock):
+        return False
+    try:
+        target = os.readlink(lock)
+        pid = int(target.rsplit("-", 1)[-1])
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "ignore")
+    except OSError:
+        return False
+    return ("chrome" in cmd or "chromium" in cmd) and user_data_dir in cmd
+
+
 def _try_hermes_local_chrome() -> bool:
     """细粒度复用 Hermes 浏览器探测模块, 启动本地 Chromium-family 浏览器。
 
@@ -140,6 +221,15 @@ def _try_hermes_local_chrome() -> bool:
     )
     os.makedirs(user_data_dir, exist_ok=True)
     logger.info("cdp-extract Chrome user-data-dir: %s", user_data_dir)
+
+    # --- 已有实例在跑就别再 Popen (否则 Chrome 转发到现有实例并开新窗) ---
+    # 2026-12-26: profile 被占用且 9222 不通 → 直接失败, 由 _ensure_cdp 计数/熔断
+    if _profile_in_use(user_data_dir):
+        logger.warning(
+            "user-data-dir 已被一个无 CDP 端口的 Chrome 占用, 跳过自动启动: %s",
+            user_data_dir,
+        )
+        return False
 
     # --- Wayland (Sway 没 DISPLAY 必须加, X11 桌面跳过) ---
     wayland_flag: list[str] = []
@@ -193,48 +283,68 @@ def _try_hermes_local_chrome() -> bool:
 def _ensure_cdp() -> bool:
     """确保 CDP 可用。
 
-    决策链:
-      ① 本地 CDP 可达 → 直接用
-      ② 调 Hermes 内置 try_launch_chrome_debug 启动本地 Chrome
-      ③ 远端隧道 (仅当 remote_host 非空, 兼容旧配置)
+    决策链 (2026-12-26 重排):
+      ⓪ 熔断中 (连续失败 3 次, 冷却 600s) → False, 不拉起任何东西
+      ① 本机 9222 已可用 → True (并重置熔断计数)
+      ② remote_host 非空 → 拉起远端隧道; 成功后 9222 可达 → True
+      ③ 回退本机: 本机 9222 不可达 → 拉起本机 Chrome → 再查 9222
+      ④ 仍失败 → 记一次失败; 连续 3 次 → 熔断
     """
-    if _check_local_cdp():
-        return True
+    if _breaker_is_open():
+        logger.info("CDP 熔断中, 跳过拉起")
+        return False
 
-    logger.info("本地 CDP 不可用, 尝试 Hermes 自动启动本地 Chrome")
-    if _try_hermes_local_chrome() and _check_local_cdp():
+    if _check_local_cdp():
+        _breaker_reset()
         return True
 
     cfg = _load_cdp_config()
     remote_host = (cfg.get("remote_host") or "").strip()
-    if not remote_host:
-        logger.warning("本地 Chrome 启动失败且未配置 remote_host, CDP 不可用")
-        return False
+    if remote_host:
+        logger.info("本地 CDP 不可用, 尝试拉起远端隧道 %s@%s",
+                    cfg.get("remote_user"), remote_host)
+        if _start_remote_tunnel(cfg) and _check_local_cdp():
+            _breaker_reset()
+            return True
+        logger.warning("远端隧道不可用, 回退本机 9222")
 
-    logger.info("本地 Chrome 启动失败, 回落隧道 %s@%s",
-                cfg.get("remote_user"), remote_host)
+    if _check_local_cdp():
+        _breaker_reset()
+        return True
 
+    logger.info("本机 9222 不可用, 尝试拉起本机 Chrome")
+    if _try_hermes_local_chrome() and _check_local_cdp():
+        _breaker_reset()
+        return True
+
+    _breaker_record_failure()
+    logger.warning("CDP 不可用 (本机 9222 无响应)")
+    return False
+
+
+def _start_remote_tunnel(cfg: dict) -> bool:
+    """调 cdp_tunnel.sh start 拉起远端隧道 (ssh -L 9222:localhost:9222)。
+
+    脚本接口: scripts/cdp_tunnel.sh {start|stop|restart|status}
+    """
     if not os.path.isfile(TUNNEL_SCRIPT):
         logger.warning("隧道脚本不存在: %s", TUNNEL_SCRIPT)
         return False
-
     env = os.environ.copy()
     env.update(_build_tunnel_env(cfg))
-
     try:
         proc = subprocess.run(
             [TUNNEL_SCRIPT, "start"],
             env=env, capture_output=True, text=True, timeout=30,
         )
-        logger.info("隧道脚本返回: %s", proc.stdout.strip()[:200])
-        if proc.returncode != 0:
-            logger.warning("隧道启动失败: %s", proc.stderr.strip()[:200])
-            return False
     except Exception as exc:
         logger.warning("隧道调用失败: %s", exc)
         return False
-
-    return _check_local_cdp()
+    logger.info("隧道脚本返回: %s", (proc.stdout or "").strip()[:200])
+    if proc.returncode != 0:
+        logger.warning("隧道启动失败: %s", (proc.stderr or "").strip()[:200])
+        return False
+    return True
 
 
 def _call_readdown(html: str, url: str = "", debug: bool = False, **extra) -> Dict[str, Any]:
@@ -569,7 +679,7 @@ class CDPExtractProvider(WebSearchProvider):
             return True
 
         logger.warning("⚠ CDP 端口 9222 不可达。尝试 Hermes local browser launcher...")
-        if _try_hermes_local_chrome():
+        if _ensure_cdp():
             return True
 
         logger.warning(
